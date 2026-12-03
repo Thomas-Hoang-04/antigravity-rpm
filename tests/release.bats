@@ -3,7 +3,7 @@
 
 load helpers
 
-NOTES=$BATS_TEST_DIRNAME/../scripts/release-notes.sh
+NOTES=$BATS_TEST_DIRNAME/../scripts/release-notes
 
 script_version() { sed -n 's/^VERSION=\([0-9.]*\).*/\1/p' "$SCRIPT"; }
 

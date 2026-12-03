@@ -10,7 +10,7 @@ load helpers
 
 @test "shellcheck finds no warnings" {
   command -v shellcheck >/dev/null || skip "shellcheck not installed"
-  run shellcheck -S warning "$SCRIPT" "$REPO_ROOT"/scripts/*.sh "$REPO_ROOT"/tests/*.bash
+  run shellcheck -S warning "$SCRIPT" "$REPO_ROOT"/scripts/* "$REPO_ROOT"/tests/*.bash
   echo "$output"
   [ "$status" -eq 0 ]
 }

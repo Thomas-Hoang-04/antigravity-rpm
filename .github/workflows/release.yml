@@ -37,7 +37,7 @@ jobs:
 
       - name: Extract release notes from CHANGELOG.md
         run: |
-          if ! scripts/release-notes.sh "$TAG" > notes.md; then
+          if ! scripts/release-notes "$TAG" > notes.md; then
             echo "::error file=CHANGELOG.md::no '## [${TAG#v}]' section with content in CHANGELOG.md"
             exit 1
           fi

@@ -1,5 +1,10 @@
 # antigravity-rpm
 
+[![CI](https://github.com/Thomas-Hoang-04/antigravity-rpm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Thomas-Hoang-04/antigravity-rpm/actions/workflows/ci.yml)
+[![Release](https://github.com/Thomas-Hoang-04/antigravity-rpm/actions/workflows/release.yml/badge.svg)](https://github.com/Thomas-Hoang-04/antigravity-rpm/actions/workflows/release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/Thomas-Hoang-04/antigravity-rpm)](https://github.com/Thomas-Hoang-04/antigravity-rpm/releases/latest)
+[![SemVer 2.0.0](https://img.shields.io/badge/semver-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
+
 Installs and keeps up to date the **Antigravity app** (Google's agent desktop app —
 not the Antigravity IDE) on Fedora/RHEL as a normal RPM. One self-contained
 script: the RPM spec, desktop entry, AppStream metadata and systemd units are

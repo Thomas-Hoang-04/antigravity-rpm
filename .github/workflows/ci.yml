@@ -1,0 +1,56 @@
+# Runs the test suite (tests/*.bats) in Fedora, natively on x86_64 and aarch64.
+# Triggers: pushes to any branch that change more than docs, every pull request,
+# manual runs, and the release workflow (which calls this before publishing).
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch or PR cancels the older run. When the release
+  # workflow calls this one, github.* describes the caller (the tag push): those
+  # runs get their own group and are never cancelled.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: registry.fedoraproject.org/fedora:latest
+    steps:
+      - name: Install test tools
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          bats ShellCheck git
+          rpm-build binutils desktop-file-utils ImageMagick appstream
+          python3 tar xz cpio findutils util-linux
+
+      - uses: actions/checkout@v7
+
+      - name: Platform
+        run: |
+          echo "uname -m: $(uname -m), rpm arch: $(rpm --eval '%{_arch}')"
+          ./antigravity-rpm version
+
+      - name: Run tests
+        run: bats --print-output-on-failure --timing tests/

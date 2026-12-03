@@ -1,0 +1,609 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# antigravity-rpm: keep Google's Antigravity desktop app (the agent app, NOT the
+# Antigravity IDE) up to date on Fedora/RHEL as a locally built RPM.
+#
+# It reads the same update feed the app's own updater uses, downloads Google's
+# Linux build, checks it against the feed's SHA-512, repackages it as an RPM
+# (/opt/antigravity, /usr/bin/antigravity, menu entry, icons, antigravity://
+# handler, AppStream entry) and installs it with dnf. Self-contained: copy this
+# one file to another machine and run "sudo ./antigravity-rpm install".
+#
+#   antigravity-rpm install               set up everything: tools, this script, the app, daily auto-update
+#   antigravity-rpm uninstall             remove the app, the timer and this script (your data is kept)
+#   antigravity-rpm check                 show installed vs latest (no root; exit 100 = update available)
+#   antigravity-rpm update [--force|--wait]  build + install the latest version now
+#   antigravity-rpm build [--arch A] [DIR]  only build the RPM into DIR (default ./dist); A = x86_64|aarch64
+#   antigravity-rpm auto-update on|off    turn the daily systemd timer on/off
+#   antigravity-rpm status                versions, desktop integration, timer, last run log
+set -euo pipefail
+shopt -s inherit_errexit # make set -e apply inside $(...) too
+
+VERSION=1.0.0 # bump on every release; the release workflow checks it matches the tag (vX.Y.Z)
+
+UPDATER=https://antigravity-hub-auto-updater-974169037036.us-central1.run.app
+ARTIFACTS=https://storage.googleapis.com/antigravity-public/antigravity-hub
+PKG=antigravity
+APP_DIR=/opt/antigravity
+CACHE=${ANTIGRAVITY_RPM_CACHE:-/var/cache/antigravity-rpm}
+SELF=/usr/local/bin/antigravity-rpm
+UNIT=antigravity-rpm-update
+UNIT_DIR=/etc/systemd/system
+LOCK=/run/antigravity-rpm.lock
+NO_AUTO_FILE=/etc/antigravity-rpm/no-auto-update # "install" leaves the timer off when this exists
+WAIT_FOR_QUIT_HOURS=24  # --auto/--wait: how long to wait for the app to be closed
+NET_WAIT_MIN=30         # --auto: how long to wait for the network (laptop Wi-Fi after login)
+# HTTPS only (also on redirects); give up on stalled downloads instead of hanging the timer.
+CURL=(curl --proto '=https' --proto-redir '=https' --connect-timeout 20 --speed-limit 1024 --speed-time 60 -fsSL)
+PY=/usr/bin/python3; [ -x "$PY" ] || PY=python3
+
+# Platform. RPM_ARCH is what rpm builds and installs packages for: the userspace
+# architecture, which "uname -m" is not under a 32-bit userland on a 64-bit kernel.
+#   GOOGLE_ARCH  folder name in Google's release bucket (linux-x64, linux-arm)
+#   FEED         the app's own update feed with checksums; Google publishes none for ARM
+#   ELF_MACHINE  e_machine of the app's binaries, checked after download
+set_platform() {
+  RPM_ARCH=$1
+  case "$RPM_ARCH" in
+    x86_64)  GOOGLE_ARCH=x64; FEED=latest-x64-linux.yml; ELF_MACHINE=62 ;;
+    aarch64) GOOGLE_ARCH=arm; FEED="";                   ELF_MACHINE=183 ;;
+    *) echo "error: Antigravity has Linux builds for x86_64 and aarch64 only, not '$RPM_ARCH'" >&2; exit 1 ;;
+  esac
+}
+NATIVE_ARCH=$(rpm --eval '%{_arch}' 2>/dev/null || uname -m)
+set_platform "$NATIVE_ARCH"
+
+platform_info() {
+  if [ -n "$FEED" ]; then echo "$RPM_ARCH (Google's linux-$GOOGLE_ARCH build, SHA-512 from the update feed)"
+  else echo "$RPM_ARCH (Google's linux-$GOOGLE_ARCH build, no published checksum)"; fi
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+log() { echo "==> $*"; }
+
+need() {
+  local missing=()
+  for c in "$@"; do command -v "$c" >/dev/null || missing+=("$c"); done
+  [ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]} (run: sudo $0 install)"
+}
+
+as_root() { # re-run this command through sudo when needed
+  [ "$(id -u)" -eq 0 ] && return
+  [ -t 0 ] || die "needs root (run with sudo)"
+  exec sudo -- "$(realpath "$0")" "$@"
+}
+
+installed_version() { rpm -q --qf '%{VERSION}' "$PKG" 2>/dev/null || echo none; }
+# Any process whose executable lives in the app dir (however it was launched).
+# (find exits 1 on other users' unreadable /proc entries, so test its output, not its status.)
+app_running() { [ -n "$(find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$APP_DIR/*" -print -quit 2>/dev/null || true)" ]; }
+# True if $1 is a strictly newer version than $2.
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+valid_version() { [[ $1 =~ ^[0-9]+(\.[0-9]+)+$ ]]; }
+
+# Prints "version<TAB>url<TAB>sha512-base64" of the newest release ("" sha = none published).
+# Runs inside $(...): every failure must die itself.
+latest_release() {
+  local version url sha manifest
+  if [ -n "$FEED" ]; then
+    # The electron-updater feed: version + per-file URL and SHA-512. Prefer the .deb.
+    manifest=$("${CURL[@]}" "$UPDATER/manifest/$FEED") || die "could not read the update feed $UPDATER/manifest/$FEED"
+    version=$(sed -n 's/^version: *//p' <<<"$manifest" | head -n1 | tr -d "\"' ")
+    IFS=$'\t' read -r url sha < <(awk '$1=="-" && $2=="url:" {u=$3; next}
+      $1=="sha512:" && u ~ /\.deb$/ {print u "\t" $2; exit}' <<<"$manifest") || true
+    valid_version "$version" || die "update feed has no usable version"
+    [[ $url =~ ^${ARTIFACTS//./\\.}/${version//./\\.}-[0-9]+/linux-$GOOGLE_ARCH/Antigravity\.deb$ ]] \
+      || die "unexpected download URL in the update feed: $url"
+    [[ $sha =~ ^[A-Za-z0-9+/]{86}==$ ]] || die "update feed has no usable SHA-512 for the .deb"
+  else
+    # No feed for this platform (ARM): the newest entry of the release list.
+    local releases
+    releases=$("${CURL[@]}" "$UPDATER/releases") || die "could not reach $UPDATER"
+    read -r version exec_id < <("$PY" -I -c '
+import json, re, sys
+rel = [r for r in json.load(sys.stdin)
+       if re.fullmatch(r"\d+(\.\d+)+", str(r.get("version", ""))) and re.fullmatch(r"\d+", str(r.get("execution_id", "")))]
+r = max(rel, key=lambda r: tuple(map(int, r["version"].split("."))))
+print(r["version"], r["execution_id"])' <<<"$releases") || die "could not read the release list"
+    local base="$ARTIFACTS/$version-$exec_id/linux-$GOOGLE_ARCH"
+    # The .deb has the same layout as on x86_64; fall back to the tarball the download page links.
+    if "${CURL[@]}" -I -o /dev/null "$base/Antigravity.deb" 2>/dev/null; then url="$base/Antigravity.deb"
+    elif "${CURL[@]}" -I -o /dev/null "$base/Antigravity.tar.gz" 2>/dev/null; then url="$base/Antigravity.tar.gz"
+    else die "Google has no linux-$GOOGLE_ARCH build of Antigravity $version"; fi
+    sha=""
+  fi
+  printf '%s\t%s\t%s\n' "$version" "$url" "$sha"
+}
+
+# Reads app.asar: prints package.json's version; with $2, also writes icon.png there.
+asar_info() {
+  "$PY" -I - "$@" <<'EOF'
+import json, struct, sys
+with open(sys.argv[1], "rb") as f:
+    h = f.read(16)
+    size, jlen = struct.unpack("<I", h[4:8])[0], struct.unpack("<I", h[12:16])[0]
+    index = json.loads(f.read(jlen)); base = 8 + size
+    def read(name):
+        e = index["files"][name]; f.seek(base + int(e["offset"])); return f.read(e["size"])
+    print(json.loads(read("package.json"))["version"])
+    if len(sys.argv) > 2:
+        open(sys.argv[2], "wb").write(read("icon.png"))
+EOF
+}
+
+# The CPU an ELF binary is built for, as e_machine (both platforms are little-endian).
+elf_machine() {
+  [ "$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || { echo none; return; }
+  local m; m=$(od -An -tu2 -j18 -N2 "$1" | tr -d ' \n')
+  echo "$m"
+}
+machine_name() { case $1 in 62) echo x86_64 ;; 183) echo aarch64 ;; *) echo "machine $1" ;; esac; }
+
+# Refuse a download whose binaries are for another CPU (a mislabelled or swapped file).
+check_binaries_platform() {
+  local f m
+  for f in "$1/antigravity" "$1/chrome_crashpad_handler" "$1/resources/bin/language_server"; do
+    [ -f "$f" ] || continue
+    m=$(elf_machine "$f")
+    [ "$m" = "$ELF_MACHINE" ] || die "${f#"$1"/} is built for $(machine_name "$m"), not $RPM_ARCH"
+  done
+  log "binaries are built for $RPM_ARCH" >&2
+}
+
+# $1 version $2 url $3 sha512 $4 work dir $5 output dir. Prints the built RPM's path.
+build_rpm() {
+  local version=$1 url=$2 sha=$3 work=$4 out=$5 src appsrc icon
+  log "downloading Antigravity $version" >&2
+  src="$work/${url##*/}"
+  "${CURL[@]}" -o "$src" "$url" || die "download failed: $url"
+  if [ -n "$sha" ]; then
+    local want got
+    want=$(base64 -d <<<"$sha" | od -An -v -tx1 | tr -d ' \n')
+    got=$(sha512sum "$src" | cut -d' ' -f1)
+    [ "$want" = "$got" ] || die "SHA-512 mismatch for $url"
+    log "SHA-512 matches the update feed" >&2
+  else
+    log "warning: Google publishes no checksum for $url; relying on HTTPS only" >&2
+  fi
+
+  log "unpacking" >&2
+  mkdir -p "$work/root"
+  case "$src" in
+    *.deb)
+      mkdir "$work/deb"; (cd "$work/deb" && ar x "$src")
+      tar -xf "$work"/deb/data.tar.* -C "$work/root"
+      appsrc="$work/root/opt/Antigravity"
+      icon="$work/root/usr/share/icons/hicolor/512x512/apps/antigravity.png" ;;
+    *.tar.gz)
+      tar -xzf "$src" -C "$work/root"
+      appsrc=$(dirname "$(find "$work/root" -maxdepth 3 -type f -name antigravity -perm -u+x | head -n1)")
+      icon="$work/icon.png" ;;
+  esac
+  [ -x "$appsrc/antigravity" ] && [ -f "$appsrc/resources/app.asar" ] || die "unexpected archive layout"
+  check_binaries_platform "$appsrc"
+  local asar_version
+  if [ "$icon" = "$work/icon.png" ]; then asar_version=$(asar_info "$appsrc/resources/app.asar" "$icon")
+  else asar_version=$(asar_info "$appsrc/resources/app.asar"); fi
+  [ "$asar_version" = "$version" ] || die "archive contains version $asar_version, expected $version"
+  [ -f "$icon" ] || die "no icon found in the archive"
+  # package-type=deb would make the in-app updater try dpkg; updates come from this tool instead.
+  rm -f "$appsrc/resources/package-type" "$appsrc/resources/apparmor-profile"
+
+  log "building the RPM" >&2
+  mkdir -p "$work/rpmbuild" "$out"
+  write_spec > "$work/antigravity.spec"
+  write_desktop > "$work/antigravity.desktop"
+  write_metainfo "$version" > "$work/antigravity.metainfo.xml"
+  rpmbuild -bb --quiet --target "$RPM_ARCH" \
+    --define "_topdir $work/rpmbuild" \
+    --define "_rpmdir $out" \
+    --define "appsrc $appsrc" \
+    --define "iconsrc $icon" \
+    --define "desktopsrc $work/antigravity.desktop" \
+    --define "metainfosrc $work/antigravity.metainfo.xml" \
+    --define "appver $version" \
+    --define "electronver $(cat "$appsrc/version" 2>/dev/null || echo unknown)" \
+    --define "cldate $(LC_ALL=C date '+%a %b %d %Y')" \
+    "$work/antigravity.spec" >&2 || die "rpmbuild failed"
+  local rpm; rpm=$(ls "$out/$RPM_ARCH/$PKG-$version"-*.rpm 2>/dev/null | head -n1 || true)
+  [ -n "$rpm" ] || die "rpmbuild produced no package"
+  echo "$rpm"
+}
+
+write_spec() {
+  cat <<'SPEC'
+# Generated by antigravity-rpm. Repackages Google's prebuilt Antigravity app.
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+%global _binary_payload w10T0.zstdio
+%global appdir /opt/antigravity
+
+Name:           antigravity
+Version:        %{appver}
+Release:        1%{?dist}
+Summary:        Antigravity, Google's agentic desktop application
+License:        LicenseRef-Proprietary
+URL:            https://antigravity.google
+ExclusiveArch:  x86_64 aarch64
+BuildRequires:  desktop-file-utils
+AutoReqProv:    no
+Requires:       gtk3
+Requires:       nss
+Requires:       alsa-lib
+Requires:       libsecret
+Requires:       mesa-libgbm
+Requires:       libdrm
+Requires:       at-spi2-core
+Requires:       cups-libs
+Requires:       libnotify
+Requires:       libXtst
+Requires:       libXScrnSaver
+Requires:       xdg-utils
+Requires:       ca-certificates
+Requires:       hicolor-icon-theme
+
+%description
+The Antigravity agent desktop app (Electron %{electronver}) packaged from
+Google's prebuilt Linux build by antigravity-rpm. Installs to %{appdir},
+provides the antigravity command, an application-menu entry with icons, and
+the antigravity:// URL handler used for sign-in.
+# Icon/desktop/MIME caches are refreshed by Fedora's file triggers
+# (hicolor-icon-theme, desktop-file-utils, shared-mime-info): no scriptlets needed.
+
+%prep
+test -x "%{appsrc}/antigravity"
+test -f "%{iconsrc}"
+
+%build
+
+%install
+install -d %{buildroot}%{appdir}
+cp -a "%{appsrc}/." %{buildroot}%{appdir}/
+chmod 0755 %{buildroot}%{appdir}/chrome-sandbox
+
+install -d %{buildroot}%{_bindir}
+ln -s %{appdir}/antigravity %{buildroot}%{_bindir}/antigravity
+
+install -d %{buildroot}%{_datadir}/applications
+desktop-file-install --dir=%{buildroot}%{_datadir}/applications "%{desktopsrc}"
+
+if command -v magick >/dev/null; then
+  for s in 16 22 24 32 48 64 128 256 512; do
+    install -d %{buildroot}%{_datadir}/icons/hicolor/${s}x${s}/apps
+    magick "%{iconsrc}" -resize ${s}x${s} %{buildroot}%{_datadir}/icons/hicolor/${s}x${s}/apps/antigravity.png
+  done
+else
+  install -Dm644 "%{iconsrc}" %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/antigravity.png
+fi
+
+# AppStream: lists the app in GNOME Software / KDE Discover like other installed apps.
+install -Dm644 "%{metainfosrc}" %{buildroot}%{_metainfodir}/com.google.antigravity.metainfo.xml
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/antigravity.desktop
+if command -v appstreamcli >/dev/null; then
+  appstreamcli validate --no-net --explain %{buildroot}%{_metainfodir}/com.google.antigravity.metainfo.xml || :
+fi
+
+%files
+%defattr(-,root,root,-)
+%{appdir}
+%{_bindir}/antigravity
+%{_datadir}/applications/antigravity.desktop
+%{_datadir}/icons/hicolor/*/apps/antigravity.png
+%{_metainfodir}/com.google.antigravity.metainfo.xml
+
+%changelog
+* %{cldate} antigravity-rpm <root@localhost> - %{appver}-1
+- Repackage Google's Linux build
+SPEC
+}
+
+write_desktop() {
+  cat <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Antigravity
+GenericName=AI Agent
+Comment=Agentic desktop application
+TryExec=/opt/antigravity/antigravity
+Exec=/opt/antigravity/antigravity %U
+Icon=antigravity
+Terminal=false
+StartupNotify=true
+StartupWMClass=antigravity
+Categories=Development;
+MimeType=x-scheme-handler/antigravity;
+Keywords=antigravity;agent;ai;chat;
+DESKTOP
+}
+
+# $1: version.
+write_metainfo() {
+  cat <<METAINFO
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.google.antigravity</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Antigravity</name>
+  <summary>Google's agentic desktop application</summary>
+  <developer id="google.com">
+    <name>Google</name>
+  </developer>
+  <description>
+    <p>Antigravity is Google's agent desktop app: describe a task and its agents plan, run and report on it.</p>
+    <p>This package was built locally by antigravity-rpm from Google's prebuilt Linux release.</p>
+  </description>
+  <launchable type="desktop-id">antigravity.desktop</launchable>
+  <icon type="stock">antigravity</icon>
+  <url type="homepage">https://antigravity.google</url>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <provides>
+    <binary>antigravity</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="$1" date="$(date +%F)"/>
+  </releases>
+</component>
+METAINFO
+}
+
+# Desktop notification to every logged-in user (we run as root from the timer).
+notify() {
+  command -v notify-send >/dev/null || return 0
+  local uid name
+  while read -r uid name _; do
+    [ -S "/run/user/$uid/bus" ] || continue
+    runuser -u "$name" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      notify-send -a Antigravity -i antigravity "$@" 2>/dev/null || true
+  done < <(loginctl list-users --no-legend 2>/dev/null)
+}
+
+# $1: auto (timer) | wait | force | "".
+cmd_update() {
+  local mode=${1:-}
+  need curl rpm rpmbuild ar tar sha512sum base64 od dnf flock
+  mkdir -p "$CACHE/rpms"; chmod 755 "$CACHE"
+  exec 9>"$LOCK"
+  if ! flock -n 9; then
+    [ "$mode" = auto ] && { log "another antigravity-rpm run is in progress"; return 0; }
+    die "another antigravity-rpm run is in progress"
+  fi
+
+  local line tries=0
+  until line=$(latest_release 2>/dev/null); do
+    # At boot a laptop may not be online yet (Wi-Fi often connects only after login).
+    [ "$mode" = auto ] && [ $((tries += 1)) -le "$NET_WAIT_MIN" ] || { latest_release >/dev/null; exit 1; }
+    [ "$tries" = 1 ] && log "update feed not reachable yet; retrying every minute for up to $NET_WAIT_MIN min"
+    sleep 60
+  done
+  local version url sha current
+  IFS=$'\t' read -r version url sha <<<"$line"
+  current=$(installed_version)
+  log "platform: $(platform_info)"
+  log "installed: $current, latest: $version"
+
+  if [ "$current" = "$version" ] && [ "$mode" != force ]; then log "already up to date"; return; fi
+  if [ "$current" != none ] && newer "$current" "$version" && [ "$mode" != force ]; then
+    die "the feed offers $version, older than the installed $current; use update --force to downgrade"
+  fi
+
+  # Reuse a package built earlier (e.g. a previous run that was waiting for the app to close).
+  local rpm
+  rpm=$(ls "$CACHE/rpms/$RPM_ARCH/$PKG-$version"-*.rpm 2>/dev/null | head -n1 || true)
+  if [ -z "$rpm" ] || [ "$mode" = force ]; then
+    WORK=$(mktemp -d "$CACHE/work.XXXXXX") # global: the EXIT trap runs outside this function
+    trap 'rm -rf "$WORK"' EXIT
+    rpm=$(build_rpm "$version" "$url" "$sha" "$WORK" "$CACHE/rpms")
+    rm -rf "$WORK"; trap - EXIT
+  else
+    log "using the package built earlier: $rpm"
+  fi
+
+  if app_running; then
+    case "$mode" in
+      auto|wait)
+        log "Antigravity is open: installing $version as soon as it is closed"
+        notify "Antigravity $version is ready" "It installs as soon as you quit Antigravity."
+        local deadline=$(( $(date +%s) + WAIT_FOR_QUIT_HOURS * 3600 ))
+        while app_running; do
+          [ "$(date +%s)" -lt "$deadline" ] || { log "still open after ${WAIT_FOR_QUIT_HOURS}h; will retry next run"; return; }
+          sleep 30
+        done ;;
+      *) die "Antigravity is running; quit it first, or use: $0 update --wait" ;;
+    esac
+  fi
+
+  log "installing $rpm"
+  if [ "$current" = "$version" ]; then dnf reinstall -y "$rpm"; else dnf install -y "$rpm"; fi
+  # Keep only the installed version's package.
+  find "$CACHE/rpms" -name "$PKG-*.rpm" ! -name "${rpm##*/}" -delete
+  log "Antigravity $version installed"
+  [ "$mode" = auto ] && notify "Antigravity updated to $version"
+  return 0
+}
+
+# build [--arch x86_64|aarch64] [DIR]: --arch builds for another platform (e.g. an ARM laptop).
+cmd_build() {
+  local out=./dist
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arch)   [ $# -ge 2 ] || die "--arch needs x86_64 or aarch64"; set_platform "$2"; shift 2 ;;
+      --arch=*) set_platform "${1#*=}"; shift ;;
+      -*)       die "unknown option $1" ;;
+      *)        out=$1; shift ;;
+    esac
+  done
+  log "platform: $(platform_info)"
+  need curl rpmbuild ar tar sha512sum base64 od
+  local line version url sha rpm
+  line=$(latest_release); IFS=$'\t' read -r version url sha <<<"$line"
+  mkdir -p "$out"; out=$(realpath "$out")
+  WORK=$(mktemp -d /var/tmp/antigravity-rpm.XXXXXX); trap 'rm -rf "$WORK"' EXIT # not /tmp: it is RAM on Fedora
+  rpm=$(build_rpm "$version" "$url" "$sha" "$WORK" "$out")
+  log "built $rpm"
+  if [ "$RPM_ARCH" = "$NATIVE_ARCH" ]; then echo "install it with: sudo dnf install $rpm"
+  else echo "copy it to an $RPM_ARCH machine and run: sudo dnf install ./${rpm##*/}"; fi
+}
+
+cmd_check() {
+  local line version current
+  line=$(latest_release); version=${line%%$'\t'*}; current=$(installed_version)
+  echo "platform:  $(platform_info)"
+  echo "installed: $current"
+  echo "latest:    $version"
+  if [ "$current" = none ] || newer "$version" "$current"; then
+    echo "update available (run: sudo $0 update)"; exit 100
+  fi
+  echo "up to date"
+}
+
+# Build tools + a copy of this script at $SELF (what the timer runs).
+install_tools() {
+  log "installing build tools"
+  dnf install -y -q rpm-build binutils desktop-file-utils ImageMagick tar xz curl util-linux findutils python3
+  [ "$(realpath "$0")" = "$SELF" ] || install -Dm755 "$(realpath "$0")" "$SELF"
+}
+
+enable_timer() {
+  [ -x "$SELF" ] || install_tools
+  cat > "$UNIT_DIR/$UNIT.service" <<EOF
+[Unit]
+Description=Update the Antigravity app (locally built RPM)
+Documentation=file://$SELF
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF update --auto
+# May wait (up to ${WAIT_FOR_QUIT_HOURS}h) for Antigravity to be closed before installing.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+EOF
+  cat > "$UNIT_DIR/$UNIT.timer" <<EOF
+[Unit]
+Description=Check for Antigravity app updates daily and after boot
+
+[Timer]
+OnBootSec=2min
+OnCalendar=daily
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now -q "$UNIT.timer"
+  rm -f "$NO_AUTO_FILE"
+  log "auto-update on: runs ~2 min after every boot and daily (turn off: sudo $SELF auto-update off)"
+  systemctl list-timers --no-pager "$UNIT.timer" | head -n2
+}
+
+disable_timer() {
+  systemctl disable --now -q "$UNIT.timer" 2>/dev/null || true
+  systemctl stop -q "$UNIT.service" 2>/dev/null || true
+  rm -f "$UNIT_DIR/$UNIT.service" "$UNIT_DIR/$UNIT.timer"
+  systemctl daemon-reload
+  [ "${1:-}" = keep-flag ] && return
+  mkdir -p "${NO_AUTO_FILE%/*}"; touch "$NO_AUTO_FILE"
+  log "auto-update off (the app stays installed; $SELF stays for manual updates)"
+}
+
+# Is the app wired into the desktop like a normal Fedora app?
+check_desktop() {
+  local ok=0
+  probe() { if "${@:2}" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; ok=1; fi; }
+  probe "rpm package: $(rpm -q $PKG 2>/dev/null || echo missing)" rpm -q "$PKG"
+  probe "command: /usr/bin/antigravity" test -x /usr/bin/antigravity
+  probe "app menu entry: /usr/share/applications/antigravity.desktop" \
+    desktop-file-validate /usr/share/applications/antigravity.desktop
+  probe "icon: hicolor antigravity.png" test -f /usr/share/icons/hicolor/256x256/apps/antigravity.png -o \
+    -f /usr/share/icons/hicolor/512x512/apps/antigravity.png
+  probe "antigravity:// sign-in handler registered" grep -q 'x-scheme-handler/antigravity=.*antigravity.desktop' \
+    /usr/share/applications/mimeinfo.cache
+  probe "software center entry (AppStream)" test -f /usr/share/metainfo/com.google.antigravity.metainfo.xml
+  return $ok
+}
+
+cmd_install() {
+  install_tools
+  local current; current=$(installed_version)
+  if [ "$current" = none ]; then log "Antigravity is not installed yet: installing the latest version"; fi
+  # A separate process, so its own set -e and exit codes apply; the timer is turned on afterwards
+  # so its first run cannot race this one for the lock.
+  local rc=0 deferred=0
+  if [ "$current" != none ] && app_running; then
+    deferred=1
+  else
+    "$SELF" update || rc=$?
+  fi
+  if [ -e "$NO_AUTO_FILE" ]; then
+    log "auto-update stays off (turned off earlier; turn on: sudo $SELF auto-update on)"
+  else
+    enable_timer
+  fi
+  if [ $deferred = 1 ]; then
+    systemctl start --no-block "$UNIT.service"
+    log "Antigravity is open: the update installs in the background as soon as you quit it"
+  fi
+  [ $rc = 0 ] || die "installing the app failed (see above); the timer will retry, or run: sudo $SELF update"
+  echo "Desktop integration:"
+  check_desktop || die "some desktop integration checks failed"
+  log "done: open Antigravity from the app menu or run 'antigravity'"
+}
+
+cmd_uninstall() {
+  app_running && die "Antigravity is running; quit it first"
+  disable_timer keep-flag
+  if rpm -q "$PKG" >/dev/null 2>&1; then dnf remove "$PKG"; fi
+  rpm -q "$PKG" >/dev/null 2>&1 && die "the app is still installed; nothing else removed"
+  rm -rf "$CACHE" "${NO_AUTO_FILE%/*}"
+  rm -f "$SELF"
+  log "removed Antigravity, its auto-update timer and antigravity-rpm"
+  log "your sign-in, settings and agent data are kept (~/.config/Antigravity, ~/.antigravity, ~/.gemini/antigravity)"
+}
+
+cmd_status() {
+  echo "platform:  $(platform_info)"
+  echo "installed: $(installed_version)"
+  [ "$(installed_version)" = none ] || { echo "desktop integration:"; check_desktop || true; }
+  local line; line=$(latest_release 2>/dev/null) && echo "latest:    ${line%%$'\t'*}" || echo "latest:    (feed not reachable)"
+  if systemctl is-enabled -q "$UNIT.timer" 2>/dev/null; then
+    echo "auto-update: on"
+    systemctl list-timers --no-pager "$UNIT.timer" | head -n2
+    echo "--- last run"
+    journalctl -u "$UNIT.service" -n 15 --no-pager -o cat 2>/dev/null || echo "(journal needs sudo or the wheel/systemd-journal group)"
+  else
+    echo "auto-update: off (enable: sudo $0 auto-update on)"
+  fi
+}
+
+[ "${BASH_SOURCE[0]:-$0}" = "$0" ] || return 0 # sourced (tests): functions only
+
+case "${1:-}" in
+  install)   as_root "$@"; cmd_install ;;
+  uninstall) as_root "$@"; cmd_uninstall ;;
+  check)  cmd_check ;;
+  update)
+    as_root "$@"
+    case "${2:-}" in --auto) cmd_update auto ;; --wait) cmd_update wait ;; --force) cmd_update force ;; "") cmd_update ;; *) die "unknown option ${2}" ;; esac ;;
+  build)  shift; cmd_build "$@" ;;
+  auto-update)
+    case "${2:-}" in
+      on)  as_root "$@"; enable_timer ;;
+      off) as_root "$@"; disable_timer ;;
+      *)   systemctl is-enabled -q "$UNIT.timer" 2>/dev/null && echo "auto-update: on" || echo "auto-update: off" ;;
+    esac ;;
+  status) cmd_status ;;
+  version|--version) echo "antigravity-rpm $VERSION" ;;
+  *) echo "antigravity-rpm $VERSION"; sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
